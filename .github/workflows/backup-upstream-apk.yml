@@ -1,0 +1,120 @@
+# 一键备份上游 HyperCar 最新 APK 到自己仓库的 Release（固定 tag：apk-backup）
+name: 备份上游 APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '指定上游版本 tag（留空 = 最新稳定版，例：v0.1.0.727）'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  backup:
+    name: 拉取并归档上游 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: fw867/hypercar
+      BACKUP_TAG: apk-backup
+    steps:
+      - name: 读取上游 Release 信息并下载 APK
+        id: upstream
+        env:
+          TAG_INPUT: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p apk
+
+          if [ -n "$TAG_INPUT" ]; then
+            REL_JSON=$(gh release view "$TAG_INPUT" --repo "$UPSTREAM" --json tagName,name,assets,url)
+          else
+            REL_JSON=$(gh release view --repo "$UPSTREAM" --json tagName,name,assets,url)
+          fi
+
+          APK_NAME=$(printf '%s' "$REL_JSON" \
+            | jq -r '.assets[] | select(.name|test("\\.apk$")) | select(.name|test("debug|sources|mapping")|not) | .name' \
+            | head -n1)
+          test -n "$APK_NAME" || { echo "::error::上游该版本没有找到 .apk 附件"; exit 1; }
+
+          UPSTREAM_TAG=$(printf '%s' "$REL_JSON" | jq -r '.tagName')
+          UPSTREAM_URL=$(printf '%s' "$REL_JSON" | jq -r '.url')
+
+          gh release download "$UPSTREAM_TAG" --repo "$UPSTREAM" \
+            --pattern "$APK_NAME" --dir apk
+
+          APK_PATH="apk/$APK_NAME"
+          test -f "$APK_PATH" || { echo "::error::下载失败：$APK_PATH"; exit 1; }
+
+          SHA=$(sha256sum "$APK_PATH" | cut -d' ' -f1)
+          SIZE=$(du -h "$APK_PATH" | cut -f1)
+
+          {
+            echo "apk_name=$APK_NAME"
+            echo "apk_path=$APK_PATH"
+            echo "upstream_tag=$UPSTREAM_TAG"
+            echo "upstream_url=$UPSTREAM_URL"
+            echo "sha=$SHA"
+            echo "size=$SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "已下载 $APK_NAME（$SIZE，SHA-256=$SHA）← 上游 $UPSTREAM_TAG"
+
+      - name: 清空自己备份 Release 里的旧 APK
+        run: |
+          set -euo pipefail
+          if ! gh release view "$BACKUP_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "备份 Release $BACKUP_TAG 尚不存在，跳过清理"
+            exit 0
+          fi
+          gh release view "$BACKUP_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' | while read -r asset; do
+              [ -n "$asset" ] || continue
+              echo "删除旧附件：$asset"
+              gh release delete-asset "$BACKUP_TAG" "$asset" \
+                --repo "$GITHUB_REPOSITORY" --yes
+            done
+
+      - name: 生成 Release 说明
+        id: notes
+        env:
+          APK_NAME: ${{ steps.upstream.outputs.apk_name }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream_tag }}
+          UPSTREAM_URL: ${{ steps.upstream.outputs.upstream_url }}
+          SHA: ${{ steps.upstream.outputs.sha }}
+          SIZE: ${{ steps.upstream.outputs.size }}
+        run: |
+          set -euo pipefail
+          NOW=$(date -u '+%Y-%m-%d %H:%M UTC')
+          {
+            echo "### HyperCar 备份 APK"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游版本 | ${UPSTREAM_TAG} |"
+            echo "| APK | \`${APK_NAME}\` |"
+            echo "| 大小 | ${SIZE} |"
+            echo "| SHA-256 | \`${SHA}\` |"
+            echo "| 备份时间 | ${NOW} |"
+            echo "| 上游 Release | ${UPSTREAM_URL} |"
+            echo
+            echo "> 本附件为上游官方签名包原样搬运，未重新签名；覆盖安装时与作者签名一致。"
+          } > notes.md
+          echo "notes=notes.md" >> "$GITHUB_OUTPUT"
+
+      - name: 上传新 APK 到备份 Release
+        run: |
+          set -euo pipefail
+          if gh release view "$BACKUP_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$BACKUP_TAG" apk/*.apk --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$BACKUP_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "HyperCar 备份 APK（最新）" --notes-file notes.md
+          else
+            gh release create "$BACKUP_TAG" apk/*.apk --repo "$GITHUB_REPOSITORY" \
+              --title "HyperCar 备份 APK（最新）" --notes-file notes.md --latest
+          fi
+          echo "已归档到：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${BACKUP_TAG}"
